@@ -12,47 +12,206 @@ const transcript = document.getElementById("transcript");
 const micButton = document.getElementById("mic");
 const messageInput = document.getElementById("messageInput");
 const sendButton = document.querySelector('#messageForm button[type="submit"]');
+const messageForm = document.getElementById("messageForm");
+const stopButton = document.getElementById("stop");
 const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
 
-let rec = null;
+let voiceMode = false;
 let listening = false;
 let busy = false;
+let recognition = null;
 let requestController = null;
+let restartTimer = null;
+let recognitionGeneration = 0;
+let speechGeneration = 0;
 
 function status(message) {
   statusEl.textContent = message;
-}
-
-function speak(message) {
-  if (!("speechSynthesis" in window)) return;
-  window.speechSynthesis.cancel();
-  const utterance = new SpeechSynthesisUtterance(message);
-  utterance.lang = "ru-RU";
-  utterance.rate = 1;
-  utterance.pitch = 1.08;
-  window.speechSynthesis.speak(utterance);
 }
 
 function setListening(value) {
   listening = value;
   micButton.classList.toggle("listening", value);
   micButton.textContent = value ? "🔴" : "🎙";
-  micButton.setAttribute(
-    "aria-label",
-    value ? "Остановить голосовой ввод" : "Начать голосовой ввод"
-  );
+  micButton.setAttribute("aria-label", value ? "Остановить голосовой режим" : "Начать голосовой режим");
 }
 
 function setBusy(value) {
   busy = value;
   sendButton.disabled = value;
   messageInput.disabled = value;
-  micButton.disabled = value;
+  // Не блокируем кнопку микрофона: она может остановить голосовой режим.
+  micButton.disabled = false;
   sendButton.textContent = value ? "Отвечаю…" : "Отправить";
 }
 
-async function askNastya(message) {
-  if (busy) return;
+function clearRestartTimer() {
+  if (restartTimer !== null) {
+    clearTimeout(restartTimer);
+    restartTimer = null;
+  }
+}
+
+function stopRecognition() {
+  recognitionGeneration++;
+  const current = recognition;
+  recognition = null;
+  setListening(false);
+  if (current) {
+    current.onstart = null;
+    current.onresult = null;
+    current.onerror = null;
+    current.onend = null;
+    try { current.abort(); } catch (_) {}
+  }
+}
+
+function stopVoiceMode(message = "Голосовой режим остановлен.") {
+  voiceMode = false;
+  clearRestartTimer();
+  stopRecognition();
+  if (requestController) requestController.abort();
+  if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+  speechGeneration++;
+  setBusy(false);
+  status(message);
+}
+
+function speak(message) {
+  return new Promise(resolve => {
+    if (!("speechSynthesis" in window)) {
+      resolve();
+      return;
+    }
+
+    const mySpeech = ++speechGeneration;
+    window.speechSynthesis.cancel();
+
+    const utterance = new SpeechSynthesisUtterance(message);
+    utterance.lang = "ru-RU";
+    utterance.rate = 1;
+    utterance.pitch = 1.08;
+
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      resolve();
+    };
+
+    utterance.onend = finish;
+    utterance.onerror = finish;
+
+    // Защита от зависания TTS на отдельных версиях Android/Chrome.
+    const fallback = setTimeout(finish, Math.max(10000, message.length * 180));
+
+    const originalFinish = finish;
+    utterance.onend = () => { clearTimeout(fallback); originalFinish(); };
+    utterance.onerror = () => { clearTimeout(fallback); originalFinish(); };
+
+    if (mySpeech !== speechGeneration) {
+      clearTimeout(fallback);
+      finish();
+      return;
+    }
+    window.speechSynthesis.speak(utterance);
+  });
+}
+
+function scheduleListening(delay = 900) {
+  clearRestartTimer();
+  if (!voiceMode) return;
+
+  restartTimer = setTimeout(() => {
+    restartTimer = null;
+    if (voiceMode && !busy && !listening) startListening();
+  }, delay);
+}
+
+function startListening() {
+  if (!voiceMode || busy || listening) return;
+  if (!window.isSecureContext || !Recognition) {
+    stopVoiceMode(!window.isSecureContext
+      ? "Для микрофона нужна защищённая HTTPS-страница."
+      : "Этот браузер не поддерживает распознавание речи.");
+    return;
+  }
+
+  clearRestartTimer();
+  const generation = ++recognitionGeneration;
+  const rec = new Recognition();
+  recognition = rec;
+  rec.lang = "ru-RU";
+  rec.continuous = false;
+  rec.interimResults = true;
+  rec.maxAlternatives = 1;
+
+  let finalText = "";
+  let submitted = false;
+
+  rec.onstart = () => {
+    if (generation !== recognitionGeneration || !voiceMode) return;
+    setListening(true);
+    status("Слушаю…");
+  };
+
+  rec.onresult = event => {
+    if (generation !== recognitionGeneration || !voiceMode) return;
+    let interim = "";
+    for (let i = event.resultIndex; i < event.results.length; i++) {
+      const phrase = event.results[i][0].transcript;
+      if (event.results[i].isFinal) finalText += phrase + " ";
+      else interim += phrase;
+    }
+    transcript.textContent = (finalText || interim).trim() || "Слушаю…";
+
+    if (finalText.trim() && !submitted) {
+      submitted = true;
+      try { rec.stop(); } catch (_) {}
+    }
+  };
+
+  rec.onerror = event => {
+    if (generation !== recognitionGeneration || !voiceMode) return;
+    const errors = {
+      "not-allowed": "Chrome не разрешил доступ к микрофону. Проверь разрешение сайта.",
+      "service-not-allowed": "Chrome заблокировал службу распознавания речи.",
+      "no-speech": "Тишина. Снова слушаю…",
+      "audio-capture": "Не удалось получить звук с микрофона.",
+      "network": "Служба распознавания речи недоступна. Проверь интернет."
+    };
+    status(errors[event.error] || ("Ошибка распознавания: " + event.error));
+    if (event.error === "not-allowed" || event.error === "service-not-allowed" ||
+        event.error === "audio-capture") {
+      stopVoiceMode(errors[event.error]);
+    }
+  };
+
+  rec.onend = () => {
+    if (generation !== recognitionGeneration || !voiceMode) return;
+    recognition = null;
+    setListening(false);
+
+    if (finalText.trim() && submitted) {
+      askNastya(finalText.trim(), true);
+    } else {
+      scheduleListening(900);
+    }
+  };
+
+  try {
+    rec.start();
+  } catch (error) {
+    if (generation !== recognitionGeneration || !voiceMode) return;
+    recognition = null;
+    setListening(false);
+    status("Не удалось запустить микрофон. Повторяю попытку…");
+    scheduleListening(1500);
+  }
+}
+
+async function askNastya(message, fromVoice = false) {
+  if (busy || !message.trim()) return;
   setBusy(true);
   status("Настя думает…");
   transcript.textContent = "Ты: " + message;
@@ -82,13 +241,23 @@ async function askNastya(message) {
 
     const reply = data.reply.trim();
     transcript.textContent = "Ты: " + message + "\n\nНастя: " + reply;
-    status("Настя ответила ♡");
-    speak(reply);
+    status("Настя отвечает…");
+
+    if (fromVoice && voiceMode) {
+      await speak(reply);
+      if (voiceMode) {
+        status("Пауза после ответа…");
+        await new Promise(resolve => setTimeout(resolve, 1100));
+      }
+    } else {
+      speak(reply);
+      status("Настя ответила ♡");
+    }
   } catch (error) {
     if (error.name === "AbortError") {
       status("Запрос остановлен.");
     } else if (error instanceof TypeError) {
-      status("Не удалось связаться с сервером. Проверь интернет и настройки Worker.");
+      status("Не удалось связаться с сервером. Проверь интернет.");
       transcript.textContent = "Сообщение не доставлено. Попробуй ещё раз.";
     } else {
       status(error.message || "Не удалось получить ответ от Насти.");
@@ -96,10 +265,11 @@ async function askNastya(message) {
   } finally {
     requestController = null;
     setBusy(false);
+    if (fromVoice && voiceMode) scheduleListening(500);
   }
 }
 
-document.getElementById("messageForm").addEventListener("submit", event => {
+messageForm.addEventListener("submit", event => {
   event.preventDefault();
   const message = messageInput.value.trim();
   if (!message) {
@@ -108,81 +278,36 @@ document.getElementById("messageForm").addEventListener("submit", event => {
     return;
   }
   messageInput.value = "";
-  askNastya(message);
+  askNastya(message, false);
 });
 
 micButton.addEventListener("click", () => {
-  if (listening) {
-    try { rec.stop(); } catch (_) {}
-    status("Останавливаю распознавание…");
+  if (voiceMode) {
+    stopVoiceMode();
     return;
   }
   if (!window.isSecureContext) {
-    status("Нужна защищённая HTTPS-страница.");
+    status("Для микрофона нужна защищённая HTTPS-страница.");
     return;
   }
   if (!Recognition) {
-    status("Голосовой ввод не поддерживается этим браузером. Напиши сообщение текстом.");
+    status("Chrome не поддерживает распознавание речи на этом устройстве.");
     return;
   }
 
-  rec = new Recognition();
-  rec.lang = "ru-RU";
-  rec.interimResults = true;
-  rec.continuous = false;
-  let finalText = "";
-
-  rec.onstart = () => {
-    setListening(true);
-    status("Слушаю…");
-    transcript.textContent = "Говори — я распознаю речь.";
-  };
-
-  rec.onresult = event => {
-    let interim = "";
-    for (let i = event.resultIndex; i < event.results.length; i++) {
-      const text = event.results[i][0].transcript;
-      if (event.results[i].isFinal) finalText += text;
-      else interim += text;
-    }
-    transcript.textContent = finalText || interim || "Слушаю…";
-  };
-
-  rec.onerror = event => {
-    const errors = {
-      "not-allowed": "Нет доступа к микрофону. Разреши его в Chrome.",
-      "no-speech": "Речь не обнаружена. Попробуй ещё раз.",
-      "audio-capture": "Не удалось получить звук с микрофона.",
-      "network": "Сервис распознавания речи недоступен. Можно написать сообщение."
-    };
-    status(errors[event.error] || ("Ошибка распознавания: " + event.error));
-  };
-
-  rec.onend = () => {
-    setListening(false);
-    if (finalText.trim()) {
-      askNastya(finalText.trim());
-    } else if (statusEl.textContent === "Слушаю…") {
-      status("Речь не распознана. Попробуй ещё раз.");
-    }
-  };
-
-  try {
-    rec.start();
-  } catch (_) {
-    setListening(false);
-    status("Не удалось запустить микрофон. Попробуй ещё раз.");
-  }
+  voiceMode = true;
+  status("Включаю микрофон…");
+  startListening();
 });
 
-document.getElementById("stop").addEventListener("click", () => {
-  if (rec && listening) {
-    try { rec.stop(); } catch (_) {}
-  }
-  if (requestController) requestController.abort();
+stopButton.addEventListener("click", () => stopVoiceMode());
+
+window.addEventListener("pagehide", () => {
+  voiceMode = false;
+  clearRestartTimer();
+  stopRecognition();
   if ("speechSynthesis" in window) window.speechSynthesis.cancel();
-  setListening(false);
-  status("Остановлено.");
 });
 </script>
 </body></html>
+
